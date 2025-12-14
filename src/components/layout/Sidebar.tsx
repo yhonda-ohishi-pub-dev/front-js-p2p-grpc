@@ -4,6 +4,7 @@ const navItems = [
   { to: '/', label: 'Dashboard', icon: '📊' },
   { to: '/apps', label: 'Apps', icon: '📱' },
   { to: '/messages', label: 'Messages', icon: '💬' },
+  { to: '/grpc-test', label: 'gRPC Test', icon: '🧪' },
 ];
 
 export function Sidebar() {

@@ -1,0 +1,9 @@
+version: v2
+plugins:
+  - remote: buf.build/bufbuild/es
+    out: src/api/generated
+    opt:
+      - target=ts
+inputs:
+  - git_repo: https://github.com/yhonda-ohishi-pub-dev/scrape-vm
+    subdir: proto
