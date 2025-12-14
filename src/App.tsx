@@ -17,25 +17,36 @@ function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const checkAuth = async () => {
+      console.log('[Auth] checkAuth started, URL:', window.location.href);
+      console.log('[Auth] isAuthenticated:', isAuthenticated);
+      console.log('[Auth] isLoggedIn:', authClient.isLoggedIn());
+
       // First, check if we have a token in URL (OAuth callback)
+      // handleCallback is async - it fetches token from /auth/token endpoint
       const token = await authClient.handleCallback();
+      console.log('[Auth] handleCallback result:', token ? 'token found' : 'no token in URL');
+
       if (token) {
         // Verify the token and get user info
         const user = await authClient.verifyToken();
+        console.log('[Auth] verifyToken result:', user);
         if (user) {
           login({
             id: user.userId,
             email: user.email,
             displayName: user.name || user.email,
           });
-          setReady(true);
-          return;
+          console.log('[Auth] login called, user set');
         }
+        setReady(true);
+        return;
       }
 
-      // If already authenticated, verify token is still valid
+      // If already authenticated or has token in storage, verify token is still valid
       if (isAuthenticated || authClient.isLoggedIn()) {
+        console.log('[Auth] checking existing token...');
         const user = await authClient.verifyToken();
+        console.log('[Auth] existing token verify result:', user);
         if (user) {
           login({
             id: user.userId,
@@ -46,6 +57,7 @@ function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       setReady(true);
+      console.log('[Auth] checkAuth complete, isReady: true');
     };
 
     checkAuth();
