@@ -18,7 +18,7 @@ function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const checkAuth = async () => {
       // First, check if we have a token in URL (OAuth callback)
-      const token = authClient.handleCallback();
+      const token = await authClient.handleCallback();
       if (token) {
         // Verify the token and get user info
         const user = await authClient.verifyToken();
