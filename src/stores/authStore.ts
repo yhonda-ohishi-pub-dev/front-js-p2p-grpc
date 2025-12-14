@@ -1,5 +1,14 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import { AuthClient } from 'cf-wbrtc-auth';
+
+const AUTH_URL = import.meta.env.VITE_AUTH_URL || 'https://cf-wbrtc-auth.m-tama-ramu.workers.dev';
+
+// Create AuthClient singleton
+export const authClient = new AuthClient({
+  authServerUrl: AUTH_URL,
+  storage: 'localStorage',
+});
 
 interface User {
   id: string;
@@ -27,7 +36,10 @@ export const useAuthStore = create<AuthState>()(
 
       login: (user) => set({ isAuthenticated: true, user }),
 
-      logout: () => set({ isAuthenticated: false, user: null }),
+      logout: () => {
+        authClient.logout();
+        set({ isAuthenticated: false, user: null });
+      },
 
       setReady: (ready) => set({ isReady: ready }),
     }),

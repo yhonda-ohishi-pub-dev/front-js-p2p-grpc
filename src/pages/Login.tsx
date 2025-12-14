@@ -1,8 +1,9 @@
-const AUTH_URL = import.meta.env.VITE_AUTH_URL || 'https://cf-wbrtc-auth.m-tama-ramu.workers.dev';
+import { authClient } from '../stores/authStore';
 
 export function Login() {
   const handleGoogleLogin = () => {
-    window.location.href = `${AUTH_URL}/auth/login`;
+    // Use AuthClient to initiate login flow with return URL
+    authClient.login();
   };
 
   return (

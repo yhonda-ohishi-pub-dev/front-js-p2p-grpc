@@ -1,10 +1,8 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { MainLayout } from './components/layout/MainLayout';
-import { Login, AuthCallback, Dashboard, GrpcTest } from './pages';
-import { useAuthStore } from './stores/authStore';
+import { Login, Dashboard, GrpcTest } from './pages';
+import { useAuthStore, authClient } from './stores/authStore';
 import { useEffect } from 'react';
-
-const AUTH_URL = import.meta.env.VITE_AUTH_URL || 'https://cf-wbrtc-auth.m-tama-ramu.workers.dev';
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { isAuthenticated } = useAuthStore();
@@ -18,29 +16,35 @@ function AuthProvider({ children }: { children: React.ReactNode }) {
   const { isAuthenticated, isReady, login, setReady } = useAuthStore();
 
   useEffect(() => {
-    // Check authentication on app load
     const checkAuth = async () => {
-      if (isAuthenticated) {
-        setReady(true);
-        return;
+      // First, check if we have a token in URL (OAuth callback)
+      const token = authClient.handleCallback();
+      if (token) {
+        // Verify the token and get user info
+        const user = await authClient.verifyToken();
+        if (user) {
+          login({
+            id: user.userId,
+            email: user.email,
+            displayName: user.name || user.email,
+          });
+          setReady(true);
+          return;
+        }
       }
 
-      try {
-        const response = await fetch(`${AUTH_URL}/api/me`, {
-          credentials: 'include',
-        });
-
-        if (response.ok) {
-          const data = await response.json();
+      // If already authenticated, verify token is still valid
+      if (isAuthenticated || authClient.isLoggedIn()) {
+        const user = await authClient.verifyToken();
+        if (user) {
           login({
-            id: data.userId,
-            email: data.email,
-            displayName: data.displayName || data.email,
+            id: user.userId,
+            email: user.email,
+            displayName: user.name || user.email,
           });
         }
-      } catch {
-        // Not authenticated
       }
+
       setReady(true);
     };
 
@@ -65,7 +69,6 @@ function App() {
         <Routes>
           {/* Public routes */}
           <Route path="/login" element={<Login />} />
-          <Route path="/auth/callback" element={<AuthCallback />} />
 
           {/* Protected routes */}
           <Route

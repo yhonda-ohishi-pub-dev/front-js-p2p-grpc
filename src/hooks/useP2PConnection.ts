@@ -1,9 +1,7 @@
 import { useEffect, useRef, useCallback } from 'react';
 import { SignalingClient, WebRTCClient } from '../p2p';
 import { useP2PStore } from '../stores/p2pStore';
-import { useAuthStore } from '../stores/authStore';
-
-const SIGNALING_URL = import.meta.env.VITE_SIGNALING_URL || 'wss://cf-wbrtc-auth.m-tama-ramu.workers.dev/ws';
+import { useAuthStore, authClient } from '../stores/authStore';
 
 export function useP2PConnection() {
   const signalingRef = useRef<SignalingClient | null>(null);
@@ -28,7 +26,9 @@ export function useP2PConnection() {
   useEffect(() => {
     if (!isAuthenticated) return;
 
-    const signaling = new SignalingClient(SIGNALING_URL);
+    // Get WebSocket URL with token from AuthClient
+    const wsUrl = authClient.getWebSocketUrl();
+    const signaling = new SignalingClient(wsUrl);
     signalingRef.current = signaling;
 
     signaling.onConnected = () => {
