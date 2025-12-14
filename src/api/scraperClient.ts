@@ -1,8 +1,21 @@
 // Type-safe gRPC client for ETCScraper service over DataChannel
 
 import { create } from '@bufbuild/protobuf';
-import { StreamingTransport, type UnaryResponse, type StreamingResponse } from './grpc';
 import { createSerializer } from './serializer';
+import type { Transport } from '../hooks/useP2PConnection';
+
+// Re-export types from cf-wbrtc-auth's transport
+export type UnaryResponse<T> = {
+  message: T;
+  headers: Record<string, string>;
+  trailers: Record<string, string>;
+};
+
+export type StreamingResponse<T> = {
+  headers: Record<string, string>;
+  trailers: Record<string, string>;
+  messages: AsyncIterable<T>;
+};
 import {
   ScrapeRequestSchema,
   ScrapeResponseSchema,
@@ -47,7 +60,7 @@ export interface ScraperClient {
 /**
  * Create a type-safe gRPC client for ETCScraper service
  */
-export function createScraperClient(transport: StreamingTransport): ScraperClient {
+export function createScraperClient(transport: Transport): ScraperClient {
   return {
     async scrape(userId: string, password: string) {
       const request = create(ScrapeRequestSchema, { userId, password });

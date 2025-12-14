@@ -49,7 +49,6 @@ export function GrpcTest() {
     connectToApp,
     disconnectFromApp,
     getTransport,
-    getTransportAsync,
   } = useP2PConnection();
 
   const [selectedApp, setSelectedApp] = useState<string | null>(null);
@@ -153,12 +152,7 @@ export function GrpcTest() {
       return;
     }
 
-    // Try sync first (cached), then async (creates new stream channel)
-    let transport = getTransport(selectedApp);
-    if (!transport) {
-      console.log('[GrpcTest] No cached transport, creating async...');
-      transport = await getTransportAsync(selectedApp);
-    }
+    const transport = getTransport(selectedApp);
     console.log('[GrpcTest] transport:', transport);
 
     if (!transport) {
