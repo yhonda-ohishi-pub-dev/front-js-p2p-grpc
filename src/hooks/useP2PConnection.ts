@@ -80,7 +80,14 @@ export function useP2PConnection() {
       removeConnection(appId);
     };
 
+    // Note: We don't use onDataChannelMessage for gRPC transport
+    // StreamingTransport adds its own listener via addEventListener
+    // This callback is only for non-gRPC messages (if any)
     webrtc.onDataChannelMessage = ({ appId, data }) => {
+      // Skip if this appId has a StreamingTransport (gRPC handles it)
+      if (transportCacheRef.current.has(appId)) {
+        return;
+      }
       const text = typeof data === 'string' ? data : new TextDecoder().decode(data as ArrayBuffer);
       addMessage({ appId, direction: 'received', data: text });
     };
@@ -149,26 +156,56 @@ export function useP2PConnection() {
   }, [addMessage]);
 
   // Get transport for gRPC calls (returns StreamingTransport)
+  // Uses a dedicated 'stream' DataChannel to avoid conflicts with the default 'data' channel
   const getTransport = useCallback((appId: string): StreamingTransport | null => {
     // Check cache first
     const cached = transportCacheRef.current.get(appId);
     if (cached && !cached.isClosed) {
+      console.log('[useP2PConnection] getTransport: returning cached transport for', appId);
       return cached;
     }
 
-    // Get DataChannel from WebRTCClient
+    // Return null for now - use getTransportAsync for new connections
     const webrtc = webrtcRef.current;
     if (!webrtc) return null;
 
-    const dataChannel = webrtc.getDataChannel(appId);
-    if (!dataChannel || dataChannel.readyState !== 'open') {
+    // Check if main data channel is open (indicates connection is established)
+    const mainChannel = webrtc.getDataChannel(appId);
+    if (!mainChannel || mainChannel.readyState !== 'open') {
       return null;
     }
 
-    // Create new StreamingTransport wrapping the DataChannel
-    const transport = new StreamingTransport(dataChannel);
-    transportCacheRef.current.set(appId, transport);
-    return transport;
+    // For sync access, return null - caller should use getTransportAsync
+    console.log('[useP2PConnection] getTransport: no cached transport, use getTransportAsync');
+    return null;
+  }, []);
+
+  // Async version that creates a dedicated 'stream' DataChannel
+  const getTransportAsync = useCallback(async (appId: string): Promise<StreamingTransport | null> => {
+    // Check cache first
+    const cached = transportCacheRef.current.get(appId);
+    if (cached && !cached.isClosed) {
+      console.log('[useP2PConnection] getTransportAsync: returning cached transport for', appId);
+      return cached;
+    }
+
+    const webrtc = webrtcRef.current;
+    if (!webrtc) return null;
+
+    try {
+      // Create a dedicated 'stream' DataChannel for StreamingTransport
+      console.log('[useP2PConnection] getTransportAsync: creating stream DataChannel for', appId);
+      const streamChannel = await webrtc.createDataChannel(appId, 'stream');
+
+      // Create StreamingTransport with the dedicated channel
+      console.log('[useP2PConnection] getTransportAsync: creating StreamingTransport for', appId);
+      const transport = new StreamingTransport(streamChannel);
+      transportCacheRef.current.set(appId, transport);
+      return transport;
+    } catch (error) {
+      console.error('[useP2PConnection] getTransportAsync: failed to create stream channel', error);
+      return null;
+    }
   }, []);
 
   return {
@@ -179,5 +216,6 @@ export function useP2PConnection() {
     disconnectFromApp,
     sendMessage,
     getTransport,
+    getTransportAsync,
   };
 }

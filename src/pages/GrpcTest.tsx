@@ -49,6 +49,7 @@ export function GrpcTest() {
     connectToApp,
     disconnectFromApp,
     getTransport,
+    getTransportAsync,
   } = useP2PConnection();
 
   const [selectedApp, setSelectedApp] = useState<string | null>(null);
@@ -81,13 +82,6 @@ export function GrpcTest() {
   const connectedApps = Array.from(connections.entries())
     .filter(([, conn]) => conn.status === 'connected')
     .map(([appId]) => appId);
-
-  const getClient = (): ScraperClient | null => {
-    if (!selectedApp) return null;
-    const transport = getTransport(selectedApp);
-    if (!transport) return null;
-    return createScraperClient(transport);
-  };
 
   // Handle streaming download
   const handleStreamDownload = async (client: ScraperClient) => {
@@ -154,16 +148,26 @@ export function GrpcTest() {
     console.log('[GrpcTest] handleCall started');
     console.log('[GrpcTest] selectedApp:', selectedApp);
 
-    const transport = selectedApp ? getTransport(selectedApp) : null;
-    console.log('[GrpcTest] transport:', transport);
-
-    const client = getClient();
-    console.log('[GrpcTest] client:', client);
-
-    if (!client) {
-      setError('Client not available - transport may not be ready');
+    if (!selectedApp) {
+      setError('No app selected');
       return;
     }
+
+    // Try sync first (cached), then async (creates new stream channel)
+    let transport = getTransport(selectedApp);
+    if (!transport) {
+      console.log('[GrpcTest] No cached transport, creating async...');
+      transport = await getTransportAsync(selectedApp);
+    }
+    console.log('[GrpcTest] transport:', transport);
+
+    if (!transport) {
+      setError('Transport not available - connection may not be ready');
+      return;
+    }
+
+    const client = createScraperClient(transport);
+    console.log('[GrpcTest] client:', client);
 
     setLoading(true);
     setError(null);

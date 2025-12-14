@@ -342,26 +342,28 @@ export class StreamingTransport {
     }
 
     const data = new Uint8Array(event.data as ArrayBuffer);
-    console.log('[StreamingTransport] handleMessage:', {
-      dataLength: data.length,
-      isStream: isStreamMessage(data),
-      pendingUnary: Array.from(this.pendingRequests.keys()),
-      pendingStream: Array.from(this.pendingStreamRequests.keys()),
-    });
 
     try {
-      if (isStreamMessage(data)) {
+      // Only check for stream message if we have pending stream requests
+      // This avoids false positives where Unary response headers contain "x-request-id"
+      const hasStreamRequests = this.pendingStreamRequests.size > 0;
+      const isStream = hasStreamRequests && isStreamMessage(data);
+      console.log('[StreamingTransport] handleMessage:', {
+        dataLength: data.length,
+        hasStreamRequests,
+        pendingStreamIds: Array.from(this.pendingStreamRequests.keys()),
+        pendingUnaryIds: Array.from(this.pendingRequests.keys()),
+        isStream,
+      });
+
+      if (isStream) {
         this.handleStreamMessage(data);
         return;
       }
 
       const responseEnvelope = decodeResponse(data);
-      console.log('[StreamingTransport] Decoded response envelope:', {
-        headers: responseEnvelope.headers,
-        messagesCount: responseEnvelope.messages.length,
-        trailers: responseEnvelope.trailers,
-      });
       const requestId = responseEnvelope.headers['x-request-id'];
+      console.log('[StreamingTransport] decoded response, requestId:', requestId);
       if (!requestId) {
         console.error('Received response without x-request-id header');
         return;
@@ -403,17 +405,10 @@ export class StreamingTransport {
   private handleStreamMessage(data: Uint8Array): void {
     try {
       const streamMsg = decodeStreamMessage(data);
-      console.log('[StreamingTransport] Stream message received:', {
-        requestId: streamMsg.requestId,
-        flag: streamMsg.flag,
-        dataLength: streamMsg.data.length,
-        pendingIds: Array.from(this.pendingStreamRequests.keys()),
-      });
-
       const pending = this.pendingStreamRequests.get(streamMsg.requestId);
 
       if (!pending) {
-        console.warn(`Received stream message for unknown request ID: ${JSON.stringify(streamMsg.requestId)}`);
+        console.warn(`Received stream message for unknown request ID: ${streamMsg.requestId}`);
         return;
       }
 

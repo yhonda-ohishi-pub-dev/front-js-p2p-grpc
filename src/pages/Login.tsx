@@ -1,6 +1,14 @@
-import { authClient } from '../stores/authStore';
+import { Navigate } from 'react-router-dom';
+import { authClient, useAuthStore } from '../stores/authStore';
 
 export function Login() {
+  const { isAuthenticated } = useAuthStore();
+
+  // If already authenticated, redirect to dashboard
+  if (isAuthenticated) {
+    return <Navigate to="/" replace />;
+  }
+
   const handleGoogleLogin = () => {
     // Use AuthClient to initiate login flow with return URL
     authClient.login();

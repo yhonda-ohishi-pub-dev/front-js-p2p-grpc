@@ -217,6 +217,12 @@ export function decodeStreamMessage(data: Uint8Array): StreamMessage {
 
 /**
  * Check if data is a stream message
+ *
+ * Stream message format: [requestId_len(4)][requestId(N)][flag(1)][data...]
+ * We check:
+ * 1. requestIdLen is reasonable (between 1 and 255)
+ * 2. requestId starts with "req-" or is JSON with "x-request-id"
+ * 3. flag is DATA (0) or END (1)
  */
 export function isStreamMessage(data: Uint8Array): boolean {
   if (data.length < 5) {
@@ -226,11 +232,30 @@ export function isStreamMessage(data: Uint8Array): boolean {
   const view = new DataView(data.buffer, data.byteOffset);
   const requestIdLen = view.getUint32(0, false);
 
+  // requestIdLen should be reasonable
   if (requestIdLen === 0 || requestIdLen > 255) {
     return false;
   }
 
   if (4 + requestIdLen + 1 > data.length) {
+    return false;
+  }
+
+  // Check if requestId looks like a valid request ID
+  const decoder = new TextDecoder('utf-8');
+  try {
+    const requestIdBytes = data.slice(4, 4 + requestIdLen);
+    const requestId = decoder.decode(requestIdBytes);
+
+    // Valid requestId should start with "req-" or be JSON with "x-request-id"
+    const isValidRequestId =
+      requestId.startsWith('req-') ||
+      (requestId.startsWith('{') && requestId.includes('x-request-id'));
+
+    if (!isValidRequestId) {
+      return false;
+    }
+  } catch {
     return false;
   }
 

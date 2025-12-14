@@ -43,7 +43,7 @@ export function AppList({ apps, connections, onConnect, onDisconnect }: AppListP
               </div>
 
               <div className="flex items-center gap-3">
-                {app.capabilities.length > 0 && (
+                {app.capabilities && app.capabilities.length > 0 && (
                   <div className="flex gap-1">
                     {app.capabilities.map((cap) => (
                       <span
