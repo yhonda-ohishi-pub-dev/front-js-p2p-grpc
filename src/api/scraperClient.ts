@@ -1,7 +1,7 @@
 // Type-safe gRPC client for ETCScraper service over DataChannel
 
 import { create } from '@bufbuild/protobuf';
-import { DataChannelTransport, UnaryResponse } from '../p2p/DataChannelTransport';
+import { StreamingTransport, type UnaryResponse, type StreamingResponse } from './grpc';
 import { createSerializer } from './serializer';
 import {
   ScrapeRequestSchema,
@@ -12,12 +12,16 @@ import {
   HealthResponseSchema,
   GetDownloadedFilesRequestSchema,
   GetDownloadedFilesResponseSchema,
+  StreamDownloadRequestSchema,
+  StreamDownloadChunkSchema,
   type ScrapeRequest,
   type ScrapeResponse,
   type ScrapeMultipleRequest,
   type ScrapeMultipleResponse,
   type HealthResponse,
   type GetDownloadedFilesResponse,
+  type StreamDownloadRequest,
+  type StreamDownloadChunk,
   type Account,
 } from './generated/scraper_pb';
 
@@ -29,18 +33,21 @@ const healthSerializer = createSerializer(HealthRequestSchema);
 const healthDeserializer = createSerializer(HealthResponseSchema);
 const getDownloadedFilesSerializer = createSerializer(GetDownloadedFilesRequestSchema);
 const getDownloadedFilesDeserializer = createSerializer(GetDownloadedFilesResponseSchema);
+const streamDownloadSerializer = createSerializer(StreamDownloadRequestSchema);
+const streamDownloadDeserializer = createSerializer(StreamDownloadChunkSchema);
 
 export interface ScraperClient {
   scrape(userId: string, password: string): Promise<UnaryResponse<ScrapeResponse>>;
   scrapeMultiple(accounts: Array<{ userId: string; password: string }>): Promise<UnaryResponse<ScrapeMultipleResponse>>;
   health(): Promise<UnaryResponse<HealthResponse>>;
   getDownloadedFiles(): Promise<UnaryResponse<GetDownloadedFilesResponse>>;
+  streamDownload(sessionFolder?: string): StreamingResponse<StreamDownloadChunk>;
 }
 
 /**
  * Create a type-safe gRPC client for ETCScraper service
  */
-export function createScraperClient(transport: DataChannelTransport): ScraperClient {
+export function createScraperClient(transport: StreamingTransport): ScraperClient {
   return {
     async scrape(userId: string, password: string) {
       const request = create(ScrapeRequestSchema, { userId, password });
@@ -70,7 +77,19 @@ export function createScraperClient(transport: DataChannelTransport): ScraperCli
         '/scraper.ETCScraper/Health',
         request,
         healthSerializer.serialize,
-        healthDeserializer.deserialize
+        (data: Uint8Array) => {
+          console.log('[ScraperClient] Health response raw data:', data);
+          console.log('[ScraperClient] Health response hex:', Array.from(data).map(b => b.toString(16).padStart(2, '0')).join(' '));
+          console.log('[ScraperClient] Health response length:', data.length);
+          try {
+            const result = healthDeserializer.deserialize(data);
+            console.log('[ScraperClient] Health response parsed:', result);
+            return result;
+          } catch (err) {
+            console.error('[ScraperClient] Health deserialize error:', err);
+            throw err;
+          }
+        }
       );
     },
 
@@ -81,6 +100,17 @@ export function createScraperClient(transport: DataChannelTransport): ScraperCli
         request,
         getDownloadedFilesSerializer.serialize,
         getDownloadedFilesDeserializer.deserialize
+      );
+    },
+
+    streamDownload(sessionFolder: string = '') {
+      const request = create(StreamDownloadRequestSchema, { sessionFolder });
+      return transport.serverStreaming<StreamDownloadRequest, StreamDownloadChunk>(
+        '/scraper.ETCScraper/StreamDownload',
+        request,
+        streamDownloadSerializer.serialize,
+        streamDownloadDeserializer.deserialize,
+        { timeout: 600000 } // 10 minutes timeout for large downloads
       );
     },
   };
@@ -94,5 +124,7 @@ export type {
   ScrapeMultipleResponse,
   HealthResponse,
   GetDownloadedFilesResponse,
+  StreamDownloadRequest,
+  StreamDownloadChunk,
   Account,
 };

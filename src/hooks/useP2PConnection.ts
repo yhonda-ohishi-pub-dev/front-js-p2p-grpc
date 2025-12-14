@@ -2,10 +2,12 @@ import { useEffect, useRef, useCallback } from 'react';
 import { SignalingClient, WebRTCClient } from '../p2p';
 import { useP2PStore } from '../stores/p2pStore';
 import { useAuthStore, authClient } from '../stores/authStore';
+import { StreamingTransport } from '../api/grpc';
 
 export function useP2PConnection() {
   const signalingRef = useRef<SignalingClient | null>(null);
   const webrtcRef = useRef<WebRTCClient | null>(null);
+  const transportCacheRef = useRef<Map<string, StreamingTransport>>(new Map());
 
   const { isAuthenticated } = useAuthStore();
   const {
@@ -24,10 +26,16 @@ export function useP2PConnection() {
 
   // Initialize signaling client
   useEffect(() => {
-    if (!isAuthenticated) return;
+    console.log('[useP2PConnection] useEffect called, isAuthenticated:', isAuthenticated);
+
+    if (!isAuthenticated) {
+      console.log('[useP2PConnection] Not authenticated, skipping');
+      return;
+    }
 
     // Get WebSocket URL with token from AuthClient
     const wsUrl = authClient.getWebSocketUrl();
+    console.log('[useP2PConnection] WebSocket URL:', wsUrl);
     const signaling = new SignalingClient(wsUrl);
     signalingRef.current = signaling;
 
@@ -140,9 +148,27 @@ export function useP2PConnection() {
     addMessage({ appId, direction: 'sent', data });
   }, [addMessage]);
 
-  // Get transport for gRPC calls
-  const getTransport = useCallback((appId: string) => {
-    return webrtcRef.current?.getTransport(appId) ?? null;
+  // Get transport for gRPC calls (returns StreamingTransport)
+  const getTransport = useCallback((appId: string): StreamingTransport | null => {
+    // Check cache first
+    const cached = transportCacheRef.current.get(appId);
+    if (cached && !cached.isClosed) {
+      return cached;
+    }
+
+    // Get DataChannel from WebRTCClient
+    const webrtc = webrtcRef.current;
+    if (!webrtc) return null;
+
+    const dataChannel = webrtc.getDataChannel(appId);
+    if (!dataChannel || dataChannel.readyState !== 'open') {
+      return null;
+    }
+
+    // Create new StreamingTransport wrapping the DataChannel
+    const transport = new StreamingTransport(dataChannel);
+    transportCacheRef.current.set(appId, transport);
+    return transport;
   }, []);
 
   return {

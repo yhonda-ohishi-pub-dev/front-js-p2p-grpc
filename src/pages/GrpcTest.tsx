@@ -4,12 +4,13 @@ import { createScraperClient, type ScraperClient } from '../api/scraperClient';
 import { AppList } from '../components/AppList';
 import { ConnectionStatus } from '../components/ConnectionStatus';
 
-type MethodName = 'health' | 'scrape' | 'scrapeMultiple' | 'getDownloadedFiles';
+type MethodName = 'health' | 'scrape' | 'scrapeMultiple' | 'getDownloadedFiles' | 'streamDownload';
 
 interface MethodConfig {
   name: string;
   description: string;
   hasParams: boolean;
+  isStreaming?: boolean;
 }
 
 const METHODS: Record<MethodName, MethodConfig> = {
@@ -33,6 +34,12 @@ const METHODS: Record<MethodName, MethodConfig> = {
     description: 'ダウンロード済みファイルの取得',
     hasParams: false,
   },
+  streamDownload: {
+    name: 'StreamDownload',
+    description: 'ストリーミングダウンロード',
+    hasParams: true,
+    isStreaming: true,
+  },
 };
 
 export function GrpcTest() {
@@ -49,10 +56,18 @@ export function GrpcTest() {
   const [userId, setUserId] = useState('');
   const [password, setPassword] = useState('');
   const [accountsJson, setAccountsJson] = useState('[\n  { "userId": "user1", "password": "pass1" },\n  { "userId": "user2", "password": "pass2" }\n]');
+  const [sessionFolder, setSessionFolder] = useState('');
   const [loading, setLoading] = useState(false);
   const [response, setResponse] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [latency, setLatency] = useState<number | null>(null);
+  const [streamProgress, setStreamProgress] = useState<{
+    fileIndex: number;
+    totalFiles: number;
+    filename: string;
+    progress: number;
+  } | null>(null);
+  const [downloadedFiles, setDownloadedFiles] = useState<Map<string, Uint8Array>>(new Map());
 
   const handleConnect = async (appId: string) => {
     try {
@@ -74,10 +89,79 @@ export function GrpcTest() {
     return createScraperClient(transport);
   };
 
+  // Handle streaming download
+  const handleStreamDownload = async (client: ScraperClient) => {
+    const startTime = performance.now();
+    setStreamProgress(null);
+    setDownloadedFiles(new Map());
+
+    const fileBuffers = new Map<string, Uint8Array[]>();
+
+    try {
+      const stream = client.streamDownload(sessionFolder || undefined);
+
+      for await (const chunk of stream.messages) {
+        const { filename, data, offset, totalSize, isLastChunk, fileIndex, totalFiles } = chunk;
+
+        // Update progress
+        setStreamProgress({
+          fileIndex,
+          totalFiles,
+          filename,
+          progress: totalSize > 0 ? Math.round((Number(offset) + data.length) / Number(totalSize) * 100) : 0,
+        });
+
+        // Accumulate data
+        if (!fileBuffers.has(filename)) {
+          fileBuffers.set(filename, []);
+        }
+        fileBuffers.get(filename)!.push(data);
+
+        // When file is complete, combine chunks
+        if (isLastChunk) {
+          const chunks = fileBuffers.get(filename)!;
+          const totalLength = chunks.reduce((acc, c) => acc + c.length, 0);
+          const combined = new Uint8Array(totalLength);
+          let offset = 0;
+          for (const c of chunks) {
+            combined.set(c, offset);
+            offset += c.length;
+          }
+          setDownloadedFiles(prev => new Map(prev).set(filename, combined));
+        }
+      }
+
+      const endTime = performance.now();
+      setLatency(Math.round(endTime - startTime));
+
+      // Create summary response
+      const summary = {
+        filesDownloaded: downloadedFiles.size,
+        files: Array.from(downloadedFiles.keys()),
+      };
+      setResponse(JSON.stringify(summary, null, 2));
+      setStreamProgress(null);
+    } catch (err) {
+      console.error('[GrpcTest] streaming error:', err);
+      setError(err instanceof Error ? err.message : 'Streaming error');
+      setStreamProgress(null);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleCall = async () => {
+    console.log('[GrpcTest] handleCall started');
+    console.log('[GrpcTest] selectedApp:', selectedApp);
+
+    const transport = selectedApp ? getTransport(selectedApp) : null;
+    console.log('[GrpcTest] transport:', transport);
+
     const client = getClient();
+    console.log('[GrpcTest] client:', client);
+
     if (!client) {
-      setError('Client not available');
+      setError('Client not available - transport may not be ready');
       return;
     }
 
@@ -90,6 +174,7 @@ export function GrpcTest() {
 
     try {
       let result;
+      console.log('[GrpcTest] calling method:', selectedMethod);
 
       switch (selectedMethod) {
         case 'health':
@@ -112,12 +197,19 @@ export function GrpcTest() {
         case 'getDownloadedFiles':
           result = await client.getDownloadedFiles();
           break;
+        case 'streamDownload':
+          await handleStreamDownload(client);
+          return; // streaming handles its own response
       }
 
       const endTime = performance.now();
       setLatency(Math.round(endTime - startTime));
-      setResponse(JSON.stringify(result.message, null, 2));
+      console.log('[GrpcTest] result:', result);
+      if (result) {
+        setResponse(JSON.stringify(result.message, null, 2));
+      }
     } catch (err) {
+      console.error('[GrpcTest] error:', err);
       setError(err instanceof Error ? err.message : 'Unknown error');
     } finally {
       setLoading(false);
@@ -129,8 +221,7 @@ export function GrpcTest() {
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-bold text-gray-900">gRPC Reflection Test</h1>
-        <span className="text-sm text-gray-500">ETCScraper Service</span>
+        <h1 className="text-2xl font-bold text-gray-900">gRPC Test</h1>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -247,6 +338,47 @@ export function GrpcTest() {
                   </div>
                 )}
 
+                {methodConfig.hasParams && selectedMethod === 'streamDownload' && (
+                  <div className="space-y-3 p-4 bg-gray-50 rounded-lg">
+                    <h3 className="font-medium text-sm text-gray-700">パラメータ</h3>
+                    <div>
+                      <label className="block text-sm text-gray-600 mb-1">
+                        Session Folder (オプション)
+                      </label>
+                      <input
+                        type="text"
+                        value={sessionFolder}
+                        onChange={(e) => setSessionFolder(e.target.value)}
+                        className="w-full px-3 py-2 border border-gray-300 rounded-lg"
+                        placeholder="空の場合は最新のセッション"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Streaming Progress */}
+                {streamProgress && (
+                  <div className="p-4 bg-blue-50 rounded-lg border border-blue-200">
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-sm font-medium text-blue-700">
+                        ダウンロード中: {streamProgress.filename}
+                      </span>
+                      <span className="text-sm text-blue-600">
+                        {streamProgress.fileIndex + 1} / {streamProgress.totalFiles} ファイル
+                      </span>
+                    </div>
+                    <div className="w-full bg-blue-200 rounded-full h-2">
+                      <div
+                        className="bg-blue-600 h-2 rounded-full transition-all duration-300"
+                        style={{ width: `${streamProgress.progress}%` }}
+                      />
+                    </div>
+                    <div className="text-xs text-blue-600 mt-1 text-right">
+                      {streamProgress.progress}%
+                    </div>
+                  </div>
+                )}
+
                 {/* Call Button */}
                 <button
                   onClick={handleCall}
@@ -320,45 +452,56 @@ export function GrpcTest() {
               )}
             </div>
           )}
+
+          {/* Downloaded Files Panel */}
+          {downloadedFiles.size > 0 && (
+            <div className="bg-white rounded-lg border border-gray-200 p-4">
+              <h2 className="font-medium text-gray-900 mb-4">
+                ダウンロード済みファイル ({downloadedFiles.size}件)
+              </h2>
+              <div className="space-y-2">
+                {Array.from(downloadedFiles.entries()).map(([filename, data]) => (
+                  <div
+                    key={filename}
+                    className="flex items-center justify-between p-3 bg-gray-50 rounded-lg"
+                  >
+                    <div className="flex items-center gap-3">
+                      <svg className="w-5 h-5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                      </svg>
+                      <div>
+                        <div className="text-sm font-medium text-gray-900">{filename}</div>
+                        <div className="text-xs text-gray-500">
+                          {(data.length / 1024).toFixed(1)} KB
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => {
+                        const buffer = new ArrayBuffer(data.length);
+                        new Uint8Array(buffer).set(data);
+                        const blob = new Blob([buffer]);
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = filename;
+                        a.click();
+                        URL.revokeObjectURL(url);
+                      }}
+                      className="px-3 py-1 text-sm bg-blue-600 text-white rounded hover:bg-blue-700"
+                    >
+                      保存
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Right Column - Status */}
         <div className="space-y-6">
           <ConnectionStatus />
-
-          {/* Service Info */}
-          <div className="bg-white rounded-lg border border-gray-200 p-4">
-            <h2 className="font-medium text-gray-900 mb-3">Service Info</h2>
-            <div className="space-y-2 text-sm">
-              <div className="flex justify-between">
-                <span className="text-gray-500">Package</span>
-                <span className="font-mono">scraper</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-gray-500">Service</span>
-                <span className="font-mono">ETCScraper</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-gray-500">Methods</span>
-                <span>{Object.keys(METHODS).length}</span>
-              </div>
-            </div>
-          </div>
-
-          {/* Method Paths */}
-          <div className="bg-white rounded-lg border border-gray-200 p-4">
-            <h2 className="font-medium text-gray-900 mb-3">gRPC Paths</h2>
-            <div className="space-y-2">
-              {(Object.keys(METHODS) as MethodName[]).map((method) => (
-                <div
-                  key={method}
-                  className="text-xs font-mono text-gray-600 bg-gray-50 px-2 py-1 rounded"
-                >
-                  /scraper.ETCScraper/{METHODS[method].name}
-                </div>
-              ))}
-            </div>
-          </div>
         </div>
       </div>
     </div>
