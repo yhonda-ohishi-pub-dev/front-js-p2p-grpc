@@ -1,14 +1,15 @@
 import { useEffect, useRef, useCallback } from 'react';
-import { SignalingClient, WebRTCClient } from '../p2p';
+import { SignalingClient, WebRTCClient, DataChannelTransport } from '../p2p';
 import { useP2PStore } from '../stores/p2pStore';
 import { useAuthStore, authClient } from '../stores/authStore';
 
-// Transport type returned by WebRTCClient.getTransport()
-export type Transport = NonNullable<ReturnType<WebRTCClient['getTransport']>>;
+// Transport type - use cf-wbrtc-auth's DataChannelTransport which supports both unary and streaming
+export type Transport = DataChannelTransport;
 
 export function useP2PConnection() {
   const signalingRef = useRef<SignalingClient | null>(null);
   const webrtcRef = useRef<WebRTCClient | null>(null);
+  // Note: We no longer manage transports ourselves - WebRTCClient.getTransport() handles this
 
   const { isAuthenticated } = useAuthStore();
   const {
@@ -62,6 +63,7 @@ export function useP2PConnection() {
     };
 
     signaling.onAppsListReceived = (payload) => {
+      console.log('[useP2PConnection] apps_list received:', JSON.stringify(payload.apps, null, 2));
       setApps(payload.apps);
     };
 
@@ -151,24 +153,35 @@ export function useP2PConnection() {
     addMessage({ appId, direction: 'sent', data });
   }, [addMessage]);
 
-  // Get transport for gRPC calls
-  // Uses WebRTCClient's internal DataChannelTransport which is already set up
-  const getTransport = useCallback((appId: string): Transport | null => {
+  // Get transport for an app - uses WebRTCClient's internal DataChannelTransport
+  // This avoids duplicate message handlers on the same DataChannel
+  const getTransportForApp = useCallback((appId: string): Transport | null => {
     const webrtc = webrtcRef.current;
     if (!webrtc) {
-      console.log('[useP2PConnection] getTransport: webrtc not available');
+      console.log('[useP2PConnection] getTransportForApp: webrtc not available');
       return null;
     }
 
     const transport = webrtc.getTransport(appId);
     if (!transport) {
-      console.log('[useP2PConnection] getTransport: transport not available for', appId);
+      console.log('[useP2PConnection] getTransportForApp: transport not available for', appId);
       return null;
     }
 
-    console.log('[useP2PConnection] getTransport: returning transport for', appId);
+    console.log('[useP2PConnection] getTransportForApp: returning transport for', appId);
     return transport;
   }, []);
+
+  // Get transport for gRPC calls (both unary and streaming)
+  const getTransport = useCallback((appId: string): Transport | null => {
+    return getTransportForApp(appId);
+  }, [getTransportForApp]);
+
+  // Get stream transport for streaming RPC calls
+  // Uses the same transport as unary calls
+  const getStreamTransport = useCallback(async (appId: string): Promise<Transport | null> => {
+    return getTransportForApp(appId);
+  }, [getTransportForApp]);
 
   return {
     wsConnected,
@@ -178,5 +191,6 @@ export function useP2PConnection() {
     disconnectFromApp,
     sendMessage,
     getTransport,
+    getStreamTransport,
   };
 }

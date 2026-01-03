@@ -136,7 +136,7 @@ export class StreamingTransport {
     }
 
     const messageBytes = serialize(request);
-    const requestId = this.generateRequestId();
+    const requestId = this.generateRequestId(true); // streaming prefix
     const headers = {
       'x-request-id': requestId,
       ...(options?.headers || {}),
@@ -331,9 +331,10 @@ export class StreamingTransport {
     }
   }
 
-  private generateRequestId(): string {
+  private generateRequestId(isStreaming = false): string {
     this.requestIdCounter++;
-    return `req-${Date.now()}-${this.requestIdCounter}`;
+    const prefix = isStreaming ? 'stream' : 'req';
+    return `${prefix}-${Date.now()}-${this.requestIdCounter}`;
   }
 
   private handleMessage(event: MessageEvent): void {
@@ -405,35 +406,80 @@ export class StreamingTransport {
   private handleStreamMessage(data: Uint8Array): void {
     try {
       const streamMsg = decodeStreamMessage(data);
+      console.log('[StreamingTransport] handleStreamMessage:', {
+        requestId: streamMsg.requestId,
+        flag: streamMsg.flag,
+        dataLength: streamMsg.data.length,
+        pendingStreamIds: Array.from(this.pendingStreamRequests.keys()),
+      });
+
       const pending = this.pendingStreamRequests.get(streamMsg.requestId);
 
       if (!pending) {
-        console.warn(`Received stream message for unknown request ID: ${streamMsg.requestId}`);
+        console.warn(`[StreamingTransport] stream message for unknown request ID: ${streamMsg.requestId}`);
         return;
       }
 
       if (streamMsg.flag === StreamFlag.DATA) {
         const { frames } = decodeFrames(streamMsg.data);
+        console.log('[StreamingTransport] DATA frames:', frames.length);
         for (const frame of frames) {
           if (frame.flags === FRAME_DATA) {
+            console.log('[StreamingTransport] calling onMessage with', frame.data.length, 'bytes');
             pending.onMessage(frame.data);
           }
         }
       } else if (streamMsg.flag === StreamFlag.END) {
-        const { frames } = decodeFrames(streamMsg.data);
+        console.log('[StreamingTransport] END raw data hex:', Array.from(streamMsg.data.slice(0, 50)).map(b => b.toString(16).padStart(2, '0')).join(' '));
+
+        // Try to parse as gRPC-Web frames first
+        const { frames, remaining } = decodeFrames(streamMsg.data);
         let trailers: Record<string, string> = {};
 
-        for (const frame of frames) {
-          if (frame.flags === FRAME_TRAILER) {
-            trailers = parseTrailers(frame.data);
+        console.log('[StreamingTransport] END frames count:', frames.length, 'remaining:', remaining.length);
+
+        // If no frames decoded but we have remaining data, it might be raw trailers
+        // Server may send trailers directly without gRPC-Web frame wrapping
+        if (frames.length === 0 && remaining.length > 0) {
+          console.log('[StreamingTransport] No frames, trying to parse remaining as raw trailers');
+          // Check if it starts with a 4-byte length prefix (Unary-style)
+          if (remaining.length >= 5) {
+            const view = new DataView(remaining.buffer, remaining.byteOffset);
+            const firstByte = remaining[0];
+            // If first byte looks like a length field (00 00 00 xx), parse as length-prefixed
+            if (firstByte === 0x00 && remaining[1] === 0x00 && remaining[2] === 0x00) {
+              const len = view.getUint32(0, false);
+              console.log('[StreamingTransport] Detected length-prefixed format, len:', len);
+              if (4 + len <= remaining.length) {
+                const trailerData = remaining.slice(4, 4 + len);
+                trailers = parseTrailers(trailerData);
+                console.log('[StreamingTransport] Parsed raw trailers:', trailers);
+              }
+            } else {
+              // Try parsing as raw trailer text
+              trailers = parseTrailers(remaining);
+              console.log('[StreamingTransport] Parsed as raw trailer text:', trailers);
+            }
+          }
+        } else {
+          for (const frame of frames) {
+            console.log('[StreamingTransport] END frame:', { flags: frame.flags, dataLength: frame.data.length });
+            if (frame.flags === FRAME_TRAILER) {
+              trailers = parseTrailers(frame.data);
+            } else if (frame.flags === FRAME_DATA) {
+              // END message might also contain data
+              console.log('[StreamingTransport] END has DATA frame, calling onMessage');
+              pending.onMessage(frame.data);
+            }
           }
         }
 
+        console.log('[StreamingTransport] END, trailers:', trailers);
         this.pendingStreamRequests.delete(streamMsg.requestId);
         pending.onEnd(trailers);
       }
     } catch (error) {
-      console.error('Failed to handle stream message:', error);
+      console.error('[StreamingTransport] Failed to handle stream message:', error);
     }
   }
 

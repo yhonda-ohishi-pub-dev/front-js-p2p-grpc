@@ -1,8 +1,11 @@
 import { useState } from 'react';
 import { useP2PConnection } from '../hooks/useP2PConnection';
+import { useReflection } from '../hooks/useReflection';
 import { createScraperClient, type ScraperClient } from '../api/scraperClient';
+import { createDynamicClient } from '../api/dynamicClient';
 import { AppList } from '../components/AppList';
 import { ConnectionStatus } from '../components/ConnectionStatus';
+import type { MethodInfo } from '../stores/reflectionStore';
 
 type MethodName = 'health' | 'scrape' | 'scrapeMultiple' | 'getDownloadedFiles' | 'streamDownload';
 
@@ -49,10 +52,18 @@ export function GrpcTest() {
     connectToApp,
     disconnectFromApp,
     getTransport,
+    getStreamTransport,
   } = useP2PConnection();
+
+  const {
+    discoverServices,
+    getServicesForApp,
+    getFieldsForMessage,
+  } = useReflection();
 
   const [selectedApp, setSelectedApp] = useState<string | null>(null);
   const [selectedMethod, setSelectedMethod] = useState<MethodName>('health');
+  const [isDiscovering, setIsDiscovering] = useState(false);
   const [userId, setUserId] = useState('');
   const [password, setPassword] = useState('');
   const [accountsJson, setAccountsJson] = useState('[\n  { "userId": "user1", "password": "pass1" },\n  { "userId": "user2", "password": "pass2" }\n]');
@@ -69,14 +80,123 @@ export function GrpcTest() {
   } | null>(null);
   const [downloadedFiles, setDownloadedFiles] = useState<Map<string, Uint8Array>>(new Map());
 
+  // Dynamic method execution state
+  const [selectedDynamicMethod, setSelectedDynamicMethod] = useState<MethodInfo | null>(null);
+  const [dynamicRequestJson, setDynamicRequestJson] = useState('{}');
+  const [dynamicLoading, setDynamicLoading] = useState(false);
+  const [dynamicResponse, setDynamicResponse] = useState<string | null>(null);
+  const [dynamicError, setDynamicError] = useState<string | null>(null);
+  const [dynamicLatency, setDynamicLatency] = useState<number | null>(null);
+
+  // Get fields for currently selected method's input type
+  const selectedMethodFields = selectedApp && selectedDynamicMethod?.inputType
+    ? getFieldsForMessage(selectedApp, selectedDynamicMethod.inputType.replace(/^\./, ''))
+    : undefined;
+
+  // Generate default JSON from field info
+  const generateDefaultJson = (fields: typeof selectedMethodFields): string => {
+    if (!fields || fields.length === 0) return '{}';
+
+    const obj: Record<string, unknown> = {};
+    for (const field of fields) {
+      // Convert snake_case to camelCase for JSON
+      const jsonName = field.jsonName || field.name.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
+
+      // Set default value based on type
+      switch (field.type) {
+        case 'TYPE_STRING':
+          obj[jsonName] = field.defaultValue || '';
+          break;
+        case 'TYPE_INT32':
+        case 'TYPE_INT64':
+        case 'TYPE_UINT32':
+        case 'TYPE_UINT64':
+        case 'TYPE_SINT32':
+        case 'TYPE_SINT64':
+        case 'TYPE_FIXED32':
+        case 'TYPE_FIXED64':
+        case 'TYPE_SFIXED32':
+        case 'TYPE_SFIXED64':
+          obj[jsonName] = field.defaultValue ? parseInt(field.defaultValue) : 0;
+          break;
+        case 'TYPE_FLOAT':
+        case 'TYPE_DOUBLE':
+          obj[jsonName] = field.defaultValue ? parseFloat(field.defaultValue) : 0.0;
+          break;
+        case 'TYPE_BOOL':
+          obj[jsonName] = field.defaultValue === 'true';
+          break;
+        case 'TYPE_BYTES':
+          obj[jsonName] = '';
+          break;
+        case 'TYPE_MESSAGE':
+          // Nested message - use empty object
+          obj[jsonName] = field.label === 'LABEL_REPEATED' ? [] : {};
+          break;
+        case 'TYPE_ENUM':
+          obj[jsonName] = 0;
+          break;
+        default:
+          obj[jsonName] = null;
+      }
+
+      // Handle repeated fields
+      if (field.label === 'LABEL_REPEATED' && field.type !== 'TYPE_MESSAGE') {
+        obj[jsonName] = [];
+      }
+    }
+
+    return JSON.stringify(obj, null, 2);
+  };
+
   const handleConnect = async (appId: string) => {
     try {
       await connectToApp(appId);
       setSelectedApp(appId);
+
+      // Auto-discover services after connection
+      const transport = getTransport(appId);
+      if (transport) {
+        setIsDiscovering(true);
+        try {
+          const result = await discoverServices(appId, transport);
+          console.log('[GrpcTest] Auto-discovered services:', result);
+        } catch (err) {
+          console.warn('[GrpcTest] Auto-discovery failed:', err);
+        } finally {
+          setIsDiscovering(false);
+        }
+      }
     } catch (err) {
       console.error('Failed to connect:', err);
     }
   };
+
+  // Discover services using gRPC Reflection
+  const handleDiscoverServices = async (appId: string) => {
+    const transport = getTransport(appId);
+    if (!transport) {
+      setError('Transport not available');
+      return;
+    }
+
+    setIsDiscovering(true);
+    setError(null);
+
+    try {
+      const result = await discoverServices(appId, transport);
+      console.log('[GrpcTest] Discovered services:', result);
+    } catch (err) {
+      console.error('[GrpcTest] Discovery failed:', err);
+      setError(err instanceof Error ? err.message : 'Discovery failed');
+    } finally {
+      setIsDiscovering(false);
+    }
+  };
+
+  // Get discovered services for selected app
+  const discoveredServices = selectedApp ? getServicesForApp(selectedApp) : [];
+  const hasDiscoveredServices = discoveredServices.length > 0;
 
   const connectedApps = Array.from(connections.entries())
     .filter(([, conn]) => conn.status === 'connected')
@@ -91,9 +211,24 @@ export function GrpcTest() {
     const fileBuffers = new Map<string, Uint8Array[]>();
 
     try {
+      console.log('[GrpcTest] Starting streamDownload, sessionFolder:', sessionFolder || '(empty)');
       const stream = client.streamDownload(sessionFolder || undefined);
+      console.log('[GrpcTest] stream object:', stream);
+      console.log('[GrpcTest] stream.messages:', stream.messages);
+      console.log('[GrpcTest] Starting to iterate stream.messages...');
 
+      let chunkCount = 0;
       for await (const chunk of stream.messages) {
+        chunkCount++;
+        console.log('[GrpcTest] Received chunk #' + chunkCount + ':', {
+          filename: chunk.filename,
+          dataLength: chunk.data.length,
+          offset: chunk.offset,
+          totalSize: chunk.totalSize,
+          isLastChunk: chunk.isLastChunk,
+          fileIndex: chunk.fileIndex,
+          totalFiles: chunk.totalFiles,
+        });
         const { filename, data, offset, totalSize, isLastChunk, fileIndex, totalFiles } = chunk;
 
         // Update progress
@@ -124,14 +259,20 @@ export function GrpcTest() {
         }
       }
 
+      console.log('[GrpcTest] Stream iteration complete, total chunks:', chunkCount);
+      console.log('[GrpcTest] Files in fileBuffers:', Array.from(fileBuffers.keys()));
+
       const endTime = performance.now();
       setLatency(Math.round(endTime - startTime));
 
-      // Create summary response
+      // Create summary response using fileBuffers (since downloadedFiles state may not be updated yet)
+      const completedFiles = Array.from(fileBuffers.keys());
       const summary = {
-        filesDownloaded: downloadedFiles.size,
-        files: Array.from(downloadedFiles.keys()),
+        filesDownloaded: completedFiles.length,
+        files: completedFiles,
+        totalChunks: chunkCount,
       };
+      console.log('[GrpcTest] Summary:', summary);
       setResponse(JSON.stringify(summary, null, 2));
       setStreamProgress(null);
     } catch (err) {
@@ -195,9 +336,22 @@ export function GrpcTest() {
         case 'getDownloadedFiles':
           result = await client.getDownloadedFiles();
           break;
-        case 'streamDownload':
-          await handleStreamDownload(client);
+        case 'streamDownload': {
+          // Use separate stream channel for streaming
+          console.log('[GrpcTest] Getting stream transport for streaming');
+          console.log('[GrpcTest] selectedApp:', selectedApp);
+          const streamTransport = await getStreamTransport(selectedApp);
+          console.log('[GrpcTest] streamTransport:', streamTransport);
+          console.log('[GrpcTest] streamTransport type:', streamTransport?.constructor?.name);
+          console.log('[GrpcTest] has serverStreaming:', typeof (streamTransport as any)?.serverStreaming);
+          if (!streamTransport) {
+            throw new Error('Stream transport not available');
+          }
+          const streamClient = createScraperClient(streamTransport);
+          console.log('[GrpcTest] streamClient created, calling handleStreamDownload');
+          await handleStreamDownload(streamClient);
           return; // streaming handles its own response
+        }
       }
 
       const endTime = performance.now();
@@ -215,6 +369,78 @@ export function GrpcTest() {
   };
 
   const methodConfig = METHODS[selectedMethod];
+
+  // Handle dynamic method call
+  const handleDynamicCall = async () => {
+    if (!selectedApp || !selectedDynamicMethod) {
+      setDynamicError('アプリとメソッドを選択してください');
+      return;
+    }
+
+    const transport = selectedDynamicMethod.isStreaming
+      ? await getStreamTransport(selectedApp)
+      : getTransport(selectedApp);
+
+    if (!transport) {
+      setDynamicError('Transport not available');
+      return;
+    }
+
+    setDynamicLoading(true);
+    setDynamicError(null);
+    setDynamicResponse(null);
+    setDynamicLatency(null);
+
+    const startTime = performance.now();
+
+    try {
+      let requestData: Record<string, unknown>;
+      try {
+        requestData = JSON.parse(dynamicRequestJson);
+      } catch {
+        throw new Error('Invalid JSON format');
+      }
+
+      const client = createDynamicClient(transport);
+
+      if (selectedDynamicMethod.isStreaming) {
+        // Server streaming
+        const stream = client.serverStreaming(
+          selectedDynamicMethod.fullPath,
+          requestData
+        );
+
+        const messages: Record<string, unknown>[] = [];
+        for await (const msg of stream.messages) {
+          messages.push(msg);
+          // Update response progressively
+          setDynamicResponse(JSON.stringify(messages, null, 2));
+        }
+
+        const endTime = performance.now();
+        setDynamicLatency(Math.round(endTime - startTime));
+        setDynamicResponse(JSON.stringify({
+          totalMessages: messages.length,
+          messages,
+        }, null, 2));
+      } else {
+        // Unary
+        const response = await client.unary(
+          selectedDynamicMethod.fullPath,
+          requestData
+        );
+
+        const endTime = performance.now();
+        setDynamicLatency(Math.round(endTime - startTime));
+        setDynamicResponse(JSON.stringify(response.message, null, 2));
+      }
+    } catch (err) {
+      console.error('[GrpcTest] Dynamic call error:', err);
+      setDynamicError(err instanceof Error ? err.message : 'Unknown error');
+    } finally {
+      setDynamicLoading(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -236,10 +462,31 @@ export function GrpcTest() {
             />
           </div>
 
-          {/* Method Selection */}
+          {/* Service Discovery */}
           {connectedApps.length > 0 && (
             <div className="bg-white rounded-lg border border-gray-200 p-4">
-              <h2 className="font-medium text-gray-900 mb-4">2. メソッド選択</h2>
+              <div className="flex items-center justify-between mb-4">
+                <h2 className="font-medium text-gray-900">2. サービス検出</h2>
+                {selectedApp && (
+                  <button
+                    onClick={() => handleDiscoverServices(selectedApp)}
+                    disabled={isDiscovering}
+                    className="px-3 py-1.5 text-sm bg-purple-600 text-white rounded-lg hover:bg-purple-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {isDiscovering ? (
+                      <span className="flex items-center gap-1">
+                        <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24">
+                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                        </svg>
+                        検出中...
+                      </span>
+                    ) : (
+                      'Discover Services'
+                    )}
+                  </button>
+                )}
+              </div>
 
               <div className="space-y-4">
                 {/* App Selector */}
@@ -261,6 +508,157 @@ export function GrpcTest() {
                   </select>
                 </div>
 
+                {/* Discovered Services */}
+                {hasDiscoveredServices && (
+                  <div className="p-4 bg-purple-50 rounded-lg border border-purple-200">
+                    <h3 className="font-medium text-sm text-purple-800 mb-3">
+                      発見されたサービス ({discoveredServices.length})
+                    </h3>
+                    <div className="space-y-3">
+                      {discoveredServices.map((service) => (
+                        <div key={service.name}>
+                          <div className="font-mono text-sm text-purple-700 mb-1">
+                            {service.name}
+                          </div>
+                          <div className="ml-4 space-y-1">
+                            {service.methods.map((method) => (
+                              <button
+                                key={method.fullPath}
+                                onClick={() => {
+                                  setSelectedDynamicMethod(method);
+                                  // Generate default JSON from field info if available
+                                  const inputType = method.inputType?.replace(/^\./, '');
+                                  const fields = inputType && selectedApp
+                                    ? getFieldsForMessage(selectedApp, inputType)
+                                    : undefined;
+                                  setDynamicRequestJson(generateDefaultJson(fields));
+                                  setDynamicResponse(null);
+                                  setDynamicError(null);
+                                }}
+                                className={`flex items-center gap-2 text-sm w-full text-left px-2 py-1 rounded transition-colors ${
+                                  selectedDynamicMethod?.fullPath === method.fullPath
+                                    ? 'bg-purple-200 text-purple-800'
+                                    : 'text-gray-600 hover:bg-purple-100'
+                                }`}
+                              >
+                                <span className="font-mono">{method.name}</span>
+                                {method.isStreaming && (
+                                  <span className="px-1.5 py-0.5 text-xs bg-blue-100 text-blue-700 rounded">
+                                    streaming
+                                  </span>
+                                )}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Dynamic Method Execution */}
+                {selectedDynamicMethod && (
+                  <div className="p-4 bg-gray-50 rounded-lg border border-gray-200">
+                    <h3 className="font-medium text-sm text-gray-700 mb-3">
+                      メソッド実行: {selectedDynamicMethod.fullPath}
+                    </h3>
+
+                    {/* Input Type Info */}
+                    {selectedDynamicMethod.inputType && (
+                      <div className="mb-3 text-xs text-gray-500">
+                        Input: <span className="font-mono">{selectedDynamicMethod.inputType}</span>
+                        {selectedDynamicMethod.outputType && (
+                          <> / Output: <span className="font-mono">{selectedDynamicMethod.outputType}</span></>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Field Info */}
+                    {selectedMethodFields && selectedMethodFields.length > 0 && (
+                      <div className="mb-4 p-2 bg-blue-50 rounded border border-blue-200">
+                        <div className="text-xs font-medium text-blue-700 mb-2">フィールド情報</div>
+                        <div className="space-y-1">
+                          {selectedMethodFields.map((field) => (
+                            <div key={field.number} className="text-xs font-mono text-blue-600">
+                              <span className="text-blue-400">{field.number}.</span>{' '}
+                              <span>{field.jsonName || field.name}</span>
+                              <span className="text-blue-400">: {field.type.replace('TYPE_', '').toLowerCase()}</span>
+                              {field.label === 'LABEL_REPEATED' && <span className="text-blue-400">[]</span>}
+                              {field.defaultValue && (
+                                <span className="text-gray-400"> = {field.defaultValue}</span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Request JSON Input */}
+                    <div className="mb-4">
+                      <label className="block text-sm text-gray-600 mb-1">
+                        Request (JSON)
+                      </label>
+                      <textarea
+                        value={dynamicRequestJson}
+                        onChange={(e) => setDynamicRequestJson(e.target.value)}
+                        className="w-full px-3 py-2 border border-gray-300 rounded-lg font-mono text-sm h-24"
+                        placeholder="{}"
+                      />
+                    </div>
+
+                    {/* Execute Button */}
+                    <button
+                      onClick={handleDynamicCall}
+                      disabled={dynamicLoading}
+                      className="w-full px-4 py-2 bg-purple-600 text-white rounded-lg hover:bg-purple-700 disabled:opacity-50 disabled:cursor-not-allowed font-medium"
+                    >
+                      {dynamicLoading ? (
+                        <span className="flex items-center justify-center gap-2">
+                          <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24">
+                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                          </svg>
+                          実行中...
+                        </span>
+                      ) : (
+                        '実行'
+                      )}
+                    </button>
+
+                    {/* Dynamic Response */}
+                    {dynamicResponse && (
+                      <div className="mt-4 p-3 bg-green-50 border border-green-200 rounded-lg">
+                        <div className="flex items-center justify-between mb-2">
+                          <span className="text-sm font-medium text-green-700">成功</span>
+                          {dynamicLatency !== null && (
+                            <span className="text-xs text-green-600">{dynamicLatency}ms</span>
+                          )}
+                        </div>
+                        <pre className="text-xs text-green-800 font-mono whitespace-pre-wrap overflow-auto max-h-64">
+                          {dynamicResponse}
+                        </pre>
+                      </div>
+                    )}
+
+                    {/* Dynamic Error */}
+                    {dynamicError && (
+                      <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-lg">
+                        <span className="text-sm font-medium text-red-700">エラー</span>
+                        <pre className="text-xs text-red-800 font-mono mt-1">{dynamicError}</pre>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Method Selection */}
+          {connectedApps.length > 0 && (
+            <div className="bg-white rounded-lg border border-gray-200 p-4">
+              <h2 className="font-medium text-gray-900 mb-4">3. メソッド選択 (プリセット)</h2>
+
+              <div className="space-y-4">
                 {/* Method Selector */}
                 <div>
                   <label className="block text-sm text-gray-600 mb-1">
@@ -415,7 +813,7 @@ export function GrpcTest() {
           {(response || error) && (
             <div className="bg-white rounded-lg border border-gray-200 p-4">
               <div className="flex items-center justify-between mb-4">
-                <h2 className="font-medium text-gray-900">3. レスポンス</h2>
+                <h2 className="font-medium text-gray-900">4. レスポンス</h2>
                 {latency !== null && (
                   <span className="text-sm text-gray-500">
                     {latency}ms

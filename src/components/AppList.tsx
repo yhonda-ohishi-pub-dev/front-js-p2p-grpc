@@ -38,6 +38,9 @@ export function AppList({ apps, connections, onConnect, onDisconnect }: AppListP
                 />
                 <div>
                   <h3 className="font-medium text-gray-900">{app.name}</h3>
+                  {app.appName && (
+                    <p className="text-sm text-blue-600">{app.appName}</p>
+                  )}
                   <p className="text-sm text-gray-500">{app.appId}</p>
                 </div>
               </div>

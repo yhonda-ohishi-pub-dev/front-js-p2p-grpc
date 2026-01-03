@@ -117,14 +117,33 @@ export function createScraperClient(transport: Transport): ScraperClient {
     },
 
     streamDownload(sessionFolder: string = '') {
+      console.log('[ScraperClient] streamDownload called, sessionFolder:', sessionFolder);
       const request = create(StreamDownloadRequestSchema, { sessionFolder });
-      return transport.serverStreaming<StreamDownloadRequest, StreamDownloadChunk>(
+      console.log('[ScraperClient] streamDownload request:', request);
+      const serialized = streamDownloadSerializer.serialize(request);
+      console.log('[ScraperClient] streamDownload serialized request:', serialized);
+      console.log('[ScraperClient] streamDownload serialized hex:', Array.from(serialized).map(b => b.toString(16).padStart(2, '0')).join(' '));
+
+      const result = transport.serverStreaming<StreamDownloadRequest, StreamDownloadChunk>(
         '/scraper.ETCScraper/StreamDownload',
         request,
         streamDownloadSerializer.serialize,
-        streamDownloadDeserializer.deserialize,
+        (data: Uint8Array) => {
+          console.log('[ScraperClient] streamDownload deserializing chunk, length:', data.length);
+          console.log('[ScraperClient] streamDownload chunk hex:', Array.from(data.slice(0, 100)).map(b => b.toString(16).padStart(2, '0')).join(' '));
+          try {
+            const chunk = streamDownloadDeserializer.deserialize(data);
+            console.log('[ScraperClient] streamDownload deserialized chunk:', chunk);
+            return chunk;
+          } catch (err) {
+            console.error('[ScraperClient] streamDownload deserialize error:', err);
+            throw err;
+          }
+        },
         { timeout: 600000 } // 10 minutes timeout for large downloads
       );
+      console.log('[ScraperClient] streamDownload result:', result);
+      return result;
     },
   };
 }
