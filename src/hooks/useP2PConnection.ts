@@ -35,6 +35,12 @@ export function useP2PConnection() {
       return;
     }
 
+    // Guard: ensure token actually exists before connecting
+    if (!authClient.isLoggedIn()) {
+      console.log('[useP2PConnection] No token in storage, skipping WebSocket connection');
+      return;
+    }
+
     // Get WebSocket URL with token from AuthClient
     const wsUrl = authClient.getWebSocketUrl();
     console.log('[useP2PConnection] WebSocket URL:', wsUrl);

@@ -53,6 +53,10 @@ function AuthProvider({ children }: { children: React.ReactNode }) {
             email: user.email,
             displayName: user.name || user.email,
           });
+        } else {
+          // Token is missing or invalid — reset auth state
+          console.log('[Auth] token invalid, logging out');
+          useAuthStore.getState().logout();
         }
       }
 

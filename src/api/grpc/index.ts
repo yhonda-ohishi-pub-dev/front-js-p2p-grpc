@@ -13,6 +13,19 @@ export {
   type StreamingResponse,
 } from './streaming-transport';
 
+export { GrpcWebTransport, type GrpcWebTransportOptions } from './grpc-web-transport';
+export {
+  GrpcWebReflectionClient,
+  type ServiceInfo as GrpcWebServiceInfo,
+  type ServiceDescriptor as GrpcWebServiceDescriptor,
+  type MethodDescriptor as GrpcWebMethodDescriptor,
+  type MessageDescriptor as GrpcWebMessageDescriptor,
+  type FieldDescriptor as GrpcWebFieldDescriptor,
+  type ListServicesResponse as GrpcWebListServicesResponse,
+  type ListServicesWithDetailsResponse as GrpcWebListServicesWithDetailsResponse,
+  type FileContainingSymbolResponse as GrpcWebFileContainingSymbolResponse,
+} from './grpc-web-reflection';
+
 export {
   type RequestEnvelope,
   type ResponseEnvelope,

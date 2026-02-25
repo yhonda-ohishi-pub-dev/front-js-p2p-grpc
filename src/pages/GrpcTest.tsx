@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useP2PConnection } from '../hooks/useP2PConnection';
 import { useReflection } from '../hooks/useReflection';
 import { createScraperClient, type ScraperClient } from '../api/scraperClient';
@@ -6,6 +6,13 @@ import { createDynamicClient } from '../api/dynamicClient';
 import { AppList } from '../components/AppList';
 import { ConnectionStatus } from '../components/ConnectionStatus';
 import type { MethodInfo } from '../stores/reflectionStore';
+import {
+  GrpcWebTransport,
+  GrpcWebReflectionClient,
+  type GrpcWebServiceDescriptor,
+  type GrpcWebMethodDescriptor,
+  type GrpcWebMessageDescriptor,
+} from '../api/grpc';
 
 type MethodName = 'health' | 'scrape' | 'scrapeMultiple' | 'getDownloadedFiles' | 'streamDownload';
 
@@ -88,13 +95,50 @@ export function GrpcTest() {
   const [dynamicError, setDynamicError] = useState<string | null>(null);
   const [dynamicLatency, setDynamicLatency] = useState<number | null>(null);
 
-  // Get fields for currently selected method's input type
+  // HTTPS endpoint reflection state
+  const [httpsEndpoint, setHttpsEndpoint] = useState('https://grpc-br.mtamaramu.com');
+  const [httpsDiscovering, setHttpsDiscovering] = useState(false);
+  const [httpsServices, setHttpsServices] = useState<GrpcWebServiceDescriptor[]>([]);
+  const [httpsMessages, setHttpsMessages] = useState<Map<string, GrpcWebMessageDescriptor>>(new Map());
+  const [httpsError, setHttpsError] = useState<string | null>(null);
+  const [httpsTransport, setHttpsTransport] = useState<GrpcWebTransport | null>(null);
+  const [selectedHttpsMethod, setSelectedHttpsMethod] = useState<(GrpcWebMethodDescriptor & { serviceName: string; fullPath: string }) | null>(null);
+  const [httpsRequestJson, setHttpsRequestJson] = useState('{}');
+  const [httpsCallLoading, setHttpsCallLoading] = useState(false);
+  const [httpsCallResponse, setHttpsCallResponse] = useState<string | null>(null);
+  const [httpsCallError, setHttpsCallError] = useState<string | null>(null);
+  const [httpsCallLatency, setHttpsCallLatency] = useState<number | null>(null);
+
+  // EtcScraperService quick actions state
+  const [etcScraperSessions, setEtcScraperSessions] = useState<Array<{ name: string; file_count?: number; [key: string]: unknown }>>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState<string>('');
+  const [sessionFiles, setSessionFiles] = useState<Array<{ name: string; size: number }>>([]);
+  const [latestSessionInfo, setLatestSessionInfo] = useState<{ session: { name: string; file_count?: number } | null; files: Array<{ name: string; size: number }> } | null>(null);
+  const [etcScraperLoading, setEtcScraperLoading] = useState<{ listSessions: boolean; listSessionFiles: boolean; downloadFile: string | null; loadingLatest: boolean }>({
+    listSessions: false,
+    listSessionFiles: false,
+    downloadFile: null,
+    loadingLatest: false,
+  });
+  const [etcScraperResponse, setEtcScraperResponse] = useState<string | null>(null);
+  const [etcScraperError, setEtcScraperError] = useState<string | null>(null);
+
+  // Check if EtcScraperService is available
+  const etcScraperService = httpsServices.find(s => s.name === 'browser_render.v1.EtcScraperService');
+  const hasEtcScraperService = !!etcScraperService;
+
+  // Get fields for currently selected method's input type (P2P)
   const selectedMethodFields = selectedApp && selectedDynamicMethod?.inputType
     ? getFieldsForMessage(selectedApp, selectedDynamicMethod.inputType.replace(/^\./, ''))
     : undefined;
 
+  // Get fields for HTTPS selected method's input type
+  const selectedHttpsMethodFields = selectedHttpsMethod?.inputType
+    ? httpsMessages.get(selectedHttpsMethod.inputType)?.fields
+    : undefined;
+
   // Generate default JSON from field info
-  const generateDefaultJson = (fields: typeof selectedMethodFields): string => {
+  const generateDefaultJson = (fields: Array<{ name: string; type: string; label: string; jsonName?: string; defaultValue?: string }> | undefined): string => {
     if (!fields || fields.length === 0) return '{}';
 
     const obj: Record<string, unknown> = {};
@@ -201,6 +245,442 @@ export function GrpcTest() {
   const connectedApps = Array.from(connections.entries())
     .filter(([, conn]) => conn.status === 'connected')
     .map(([appId]) => appId);
+
+  // Discover services from HTTPS endpoint
+  const handleHttpsDiscoverServices = async () => {
+    if (!httpsEndpoint) {
+      setHttpsError('エンドポイントURLを入力してください');
+      return;
+    }
+
+    setHttpsDiscovering(true);
+    setHttpsError(null);
+    setHttpsServices([]);
+    setHttpsMessages(new Map());
+    setSelectedHttpsMethod(null);
+
+    try {
+      // Create transport with JSON mode for API calls (Reflection uses proto internally)
+      const transport = new GrpcWebTransport(httpsEndpoint, { useJson: true });
+      setHttpsTransport(transport);
+
+      // Use proto transport for reflection (reflection API requires proto format)
+      const reflectionTransport = new GrpcWebTransport(httpsEndpoint);
+      const reflectionClient = new GrpcWebReflectionClient(reflectionTransport);
+      const result = await reflectionClient.listServicesWithDetails();
+
+      console.log('[GrpcTest] HTTPS services discovered:', result);
+      setHttpsServices(result.services);
+      setHttpsMessages(result.messages);
+    } catch (err) {
+      console.error('[GrpcTest] HTTPS discovery failed:', err);
+      setHttpsError(err instanceof Error ? err.message : 'Discovery failed');
+    } finally {
+      setHttpsDiscovering(false);
+    }
+  };
+
+  // Auto-discover on mount
+  const hasAutoDiscovered = useRef(false);
+  useEffect(() => {
+    if (!hasAutoDiscovered.current && httpsEndpoint) {
+      hasAutoDiscovered.current = true;
+      handleHttpsDiscoverServices();
+    }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Fetch latest session info when transport is available
+  const fetchLatestSessionInfo = async (transport: GrpcWebTransport) => {
+    setEtcScraperLoading(prev => ({ ...prev, loadingLatest: true }));
+    try {
+      const dummySerialize = () => new Uint8Array(0);
+      const dummyDeserialize = (data: Uint8Array) => data as unknown as Record<string, unknown>;
+
+      // Get sessions
+      const sessionsResponse = await transport.unary<Record<string, unknown>, Record<string, unknown>>(
+        '/browser_render.v1.EtcScraperService/ListSessions',
+        {},
+        dummySerialize,
+        dummyDeserialize
+      );
+
+      const sessionsResult = sessionsResponse.message as { sessions?: Array<{ name: string; file_count?: number }> };
+      const sessions = sessionsResult.sessions || [];
+
+      if (sessions.length === 0) {
+        setLatestSessionInfo({ session: null, files: [] });
+        return;
+      }
+
+      const latestSession = sessions[0];
+
+      // Get files for latest session
+      const filesResponse = await transport.unary<Record<string, unknown>, Record<string, unknown>>(
+        '/browser_render.v1.EtcScraperService/ListSessionFiles',
+        { session_id: latestSession.name },
+        dummySerialize,
+        dummyDeserialize
+      );
+
+      const filesResult = filesResponse.message as { files?: Array<{ name: string; size: number }> };
+      setLatestSessionInfo({
+        session: latestSession,
+        files: filesResult.files || [],
+      });
+    } catch (err) {
+      console.error('[GrpcTest] fetchLatestSessionInfo error:', err);
+    } finally {
+      setEtcScraperLoading(prev => ({ ...prev, loadingLatest: false }));
+    }
+  };
+
+  // Auto-fetch latest session info when httpsTransport becomes available
+  useEffect(() => {
+    if (httpsTransport && !latestSessionInfo) {
+      fetchLatestSessionInfo(httpsTransport);
+    }
+  }, [httpsTransport]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Handle EtcScraperService ListSessions call
+  const handleListSessions = async () => {
+    if (!httpsTransport) {
+      setEtcScraperError('Transport not available');
+      return;
+    }
+
+    setEtcScraperLoading(prev => ({ ...prev, listSessions: true }));
+    setEtcScraperError(null);
+    setEtcScraperResponse(null);
+
+    try {
+      const dummySerialize = () => new Uint8Array(0);
+      const dummyDeserialize = (data: Uint8Array) => data as unknown as Record<string, unknown>;
+
+      const response = await httpsTransport.unary<Record<string, unknown>, Record<string, unknown>>(
+        '/browser_render.v1.EtcScraperService/ListSessions',
+        {},
+        dummySerialize,
+        dummyDeserialize
+      );
+
+      const result = response.message as { sessions?: Array<{ name: string; file_count?: number; [key: string]: unknown }> };
+      setEtcScraperSessions(result.sessions || []);
+      setEtcScraperResponse(JSON.stringify(response.message, null, 2));
+    } catch (err) {
+      console.error('[GrpcTest] ListSessions error:', err);
+      setEtcScraperError(err instanceof Error ? err.message : 'Unknown error');
+    } finally {
+      setEtcScraperLoading(prev => ({ ...prev, listSessions: false }));
+    }
+  };
+
+  // Handle EtcScraperService ListSessionFiles call
+  const handleListSessionFiles = async () => {
+    if (!httpsTransport) {
+      setEtcScraperError('Transport not available');
+      return;
+    }
+
+    setEtcScraperLoading(prev => ({ ...prev, listSessionFiles: true }));
+    setEtcScraperError(null);
+    setEtcScraperResponse(null);
+    setSessionFiles([]);
+
+    try {
+      const dummySerialize = () => new Uint8Array(0);
+      const dummyDeserialize = (data: Uint8Array) => data as unknown as Record<string, unknown>;
+
+      const response = await httpsTransport.unary<Record<string, unknown>, Record<string, unknown>>(
+        '/browser_render.v1.EtcScraperService/ListSessionFiles',
+        { session_id: selectedSessionId },
+        dummySerialize,
+        dummyDeserialize
+      );
+
+      const result = response.message as { files?: Array<{ name: string; size: number }> };
+      setSessionFiles(result.files || []);
+      setEtcScraperResponse(JSON.stringify(response.message, null, 2));
+    } catch (err) {
+      console.error('[GrpcTest] ListSessionFiles error:', err);
+      setEtcScraperError(err instanceof Error ? err.message : 'Unknown error');
+    } finally {
+      setEtcScraperLoading(prev => ({ ...prev, listSessionFiles: false }));
+    }
+  };
+
+  // Handle EtcScraperService DownloadFile call (server streaming)
+  const handleDownloadFile = async (fileName: string, sessionId?: string) => {
+    if (!httpsTransport) {
+      setEtcScraperError('Transport not available');
+      return;
+    }
+
+    const targetSessionId = sessionId ?? selectedSessionId;
+    setEtcScraperLoading(prev => ({ ...prev, downloadFile: fileName }));
+    setEtcScraperError(null);
+
+    try {
+      const dummySerialize = () => new Uint8Array(0);
+      const dummyDeserialize = (data: Uint8Array) => data as unknown as Record<string, unknown>;
+
+      // DownloadFile is server streaming
+      const stream = httpsTransport.serverStreaming<Record<string, unknown>, Record<string, unknown>>(
+        '/browser_render.v1.EtcScraperService/DownloadFile',
+        { session_id: targetSessionId, file_name: fileName },
+        dummySerialize,
+        dummyDeserialize
+      );
+
+      // Collect all chunks
+      const chunks: Uint8Array[] = [];
+      let totalSize = 0;
+
+      for await (const chunk of stream.messages) {
+        const data = chunk.data as string | Uint8Array;
+        if (data) {
+          // data might be base64 encoded in JSON mode
+          let bytes: Uint8Array;
+          if (typeof data === 'string') {
+            // Base64 decode
+            const binaryString = atob(data);
+            bytes = new Uint8Array(binaryString.length);
+            for (let i = 0; i < binaryString.length; i++) {
+              bytes[i] = binaryString.charCodeAt(i);
+            }
+          } else {
+            bytes = data;
+          }
+          chunks.push(bytes);
+          totalSize += bytes.length;
+        }
+      }
+
+      // Combine chunks
+      const combined = new Uint8Array(totalSize);
+      let offset = 0;
+      for (const chunk of chunks) {
+        combined.set(chunk, offset);
+        offset += chunk.length;
+      }
+
+      // Download the file
+      const blob = new Blob([combined], { type: 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+
+      setEtcScraperResponse(`Downloaded: ${fileName} (${totalSize} bytes)`);
+    } catch (err) {
+      console.error('[GrpcTest] DownloadFile error:', err);
+      setEtcScraperError(err instanceof Error ? err.message : 'Unknown error');
+    } finally {
+      setEtcScraperLoading(prev => ({ ...prev, downloadFile: null }));
+    }
+  };
+
+  // Download all files from latest session (one-click)
+  const handleDownloadLatest = async () => {
+    if (!httpsTransport) {
+      setEtcScraperError('Transport not available');
+      return;
+    }
+
+    setEtcScraperLoading(prev => ({ ...prev, downloadFile: 'latest' }));
+    setEtcScraperError(null);
+    setEtcScraperResponse(null);
+
+    try {
+      const dummySerialize = () => new Uint8Array(0);
+      const dummyDeserialize = (data: Uint8Array) => data as unknown as Record<string, unknown>;
+
+      // 1. Get latest session
+      const sessionsResponse = await httpsTransport.unary<Record<string, unknown>, Record<string, unknown>>(
+        '/browser_render.v1.EtcScraperService/ListSessions',
+        {},
+        dummySerialize,
+        dummyDeserialize
+      );
+
+      const sessionsResult = sessionsResponse.message as { sessions?: Array<{ name: string; file_count?: number }> };
+      const sessions = sessionsResult.sessions || [];
+
+      if (sessions.length === 0) {
+        setEtcScraperError('セッションがありません');
+        setEtcScraperLoading(prev => ({ ...prev, downloadFile: null }));
+        return;
+      }
+
+      const latestSession = sessions[0];
+
+      // 2. Get files in latest session
+      const filesResponse = await httpsTransport.unary<Record<string, unknown>, Record<string, unknown>>(
+        '/browser_render.v1.EtcScraperService/ListSessionFiles',
+        { session_id: latestSession.name },
+        dummySerialize,
+        dummyDeserialize
+      );
+
+      const filesResult = filesResponse.message as { files?: Array<{ name: string; size: number }> };
+      const files = filesResult.files || [];
+
+      if (files.length === 0) {
+        setEtcScraperError(`セッション ${latestSession.name} にファイルがありません`);
+        setEtcScraperLoading(prev => ({ ...prev, downloadFile: null }));
+        return;
+      }
+
+      // 3. Download all files
+      setEtcScraperResponse(`Downloading ${files.length} files from ${latestSession.name}...`);
+
+      const downloadedFilesList: string[] = [];
+      for (const file of files) {
+        setEtcScraperResponse(`Downloading: ${file.name} (${downloadedFilesList.length + 1}/${files.length})...`);
+
+        // Download file using server streaming (same as handleDownloadFile)
+        console.log('[DownloadLatest] Starting stream for:', file.name);
+        const stream = httpsTransport.serverStreaming<Record<string, unknown>, Record<string, unknown>>(
+          '/browser_render.v1.EtcScraperService/DownloadFile',
+          { session_id: latestSession.name, file_name: file.name },
+          dummySerialize,
+          dummyDeserialize
+        );
+        console.log('[DownloadLatest] Stream created:', stream);
+
+        // Collect all chunks from stream
+        const chunks: Uint8Array[] = [];
+        let totalSize = 0;
+        let chunkCount = 0;
+
+        console.log('[DownloadLatest] Starting to iterate stream.messages...');
+        for await (const chunk of stream.messages) {
+          chunkCount++;
+          console.log('[DownloadLatest] Received chunk #' + chunkCount + ':', chunk);
+          const data = chunk.data as string | Uint8Array;
+          if (data) {
+            // data might be base64 encoded in JSON mode
+            let bytes: Uint8Array;
+            if (typeof data === 'string') {
+              // Base64 decode
+              console.log('[DownloadLatest] Decoding base64, length:', data.length);
+              const binaryString = atob(data);
+              bytes = new Uint8Array(binaryString.length);
+              for (let i = 0; i < binaryString.length; i++) {
+                bytes[i] = binaryString.charCodeAt(i);
+              }
+            } else {
+              bytes = data;
+            }
+            chunks.push(bytes);
+            totalSize += bytes.length;
+            console.log('[DownloadLatest] Chunk processed, totalSize:', totalSize);
+          }
+        }
+        console.log('[DownloadLatest] Stream complete, total chunks:', chunkCount, 'totalSize:', totalSize);
+
+        // Combine chunks
+        const combined = new Uint8Array(totalSize);
+        let offset = 0;
+        for (const chunk of chunks) {
+          combined.set(chunk, offset);
+          offset += chunk.length;
+        }
+
+        const blob = new Blob([combined], { type: 'application/octet-stream' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = file.name;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+
+        downloadedFilesList.push(`${file.name} (${totalSize} bytes)`);
+      }
+
+      setEtcScraperResponse(`Downloaded ${downloadedFilesList.length} files:\n${downloadedFilesList.join('\n')}`);
+
+    } catch (err) {
+      console.error('[GrpcTest] DownloadLatest error:', err);
+      setEtcScraperError(err instanceof Error ? err.message : 'Unknown error');
+    } finally {
+      setEtcScraperLoading(prev => ({ ...prev, downloadFile: null }));
+    }
+  };
+
+  // Handle HTTPS method call
+  const handleHttpsCall = async () => {
+    if (!httpsTransport || !selectedHttpsMethod) {
+      setHttpsCallError('サービスを選択してください');
+      return;
+    }
+
+    setHttpsCallLoading(true);
+    setHttpsCallError(null);
+    setHttpsCallResponse(null);
+    setHttpsCallLatency(null);
+
+    const startTime = performance.now();
+
+    try {
+      let requestData: Record<string, unknown>;
+      try {
+        requestData = JSON.parse(httpsRequestJson);
+      } catch {
+        throw new Error('Invalid JSON format');
+      }
+
+      // Transport is already in JSON mode, so we can call directly
+      // The serialize/deserialize functions are ignored in JSON mode
+      const dummySerialize = () => new Uint8Array(0);
+      const dummyDeserialize = (data: Uint8Array) => data as unknown as Record<string, unknown>;
+
+      if (selectedHttpsMethod.serverStreaming) {
+        // Server streaming
+        const stream = httpsTransport.serverStreaming<Record<string, unknown>, Record<string, unknown>>(
+          selectedHttpsMethod.fullPath,
+          requestData,
+          dummySerialize,
+          dummyDeserialize
+        );
+
+        const messages: Record<string, unknown>[] = [];
+        for await (const msg of stream.messages) {
+          messages.push(msg);
+          setHttpsCallResponse(JSON.stringify(messages, null, 2));
+        }
+
+        const endTime = performance.now();
+        setHttpsCallLatency(Math.round(endTime - startTime));
+        setHttpsCallResponse(JSON.stringify({
+          totalMessages: messages.length,
+          messages,
+        }, null, 2));
+      } else {
+        // Unary
+        const response = await httpsTransport.unary<Record<string, unknown>, Record<string, unknown>>(
+          selectedHttpsMethod.fullPath,
+          requestData,
+          dummySerialize,
+          dummyDeserialize
+        );
+
+        const endTime = performance.now();
+        setHttpsCallLatency(Math.round(endTime - startTime));
+        setHttpsCallResponse(JSON.stringify(response.message, null, 2));
+      }
+    } catch (err) {
+      console.error('[GrpcTest] HTTPS call error:', err);
+      setHttpsCallError(err instanceof Error ? err.message : 'Unknown error');
+    } finally {
+      setHttpsCallLoading(false);
+    }
+  };
 
   // Handle streaming download
   const handleStreamDownload = async (client: ScraperClient) => {
@@ -893,6 +1373,376 @@ export function GrpcTest() {
               </div>
             </div>
           )}
+
+          {/* HTTPS Endpoint Reflection */}
+          <div className="bg-white rounded-lg border border-gray-200 p-4">
+            <h2 className="font-medium text-gray-900 mb-4">HTTPS エンドポイント Reflection</h2>
+
+            <div className="space-y-4">
+              {/* Endpoint URL Input */}
+              <div>
+                <label className="block text-sm text-gray-600 mb-1">
+                  gRPC-Web エンドポイント URL
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={httpsEndpoint}
+                    onChange={(e) => setHttpsEndpoint(e.target.value)}
+                    className="flex-1 px-3 py-2 border border-gray-300 rounded-lg font-mono text-sm"
+                    placeholder="https://example.com"
+                  />
+                  <button
+                    onClick={handleHttpsDiscoverServices}
+                    disabled={httpsDiscovering}
+                    className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {httpsDiscovering ? (
+                      <span className="flex items-center gap-1">
+                        <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24">
+                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                        </svg>
+                        検出中...
+                      </span>
+                    ) : (
+                      'Discover'
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {/* HTTPS Error */}
+              {httpsError && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-lg">
+                  <span className="text-sm text-red-700">{httpsError}</span>
+                </div>
+              )}
+
+              {/* EtcScraperService Quick Actions */}
+              {hasEtcScraperService && (
+                <div className="p-4 bg-orange-50 rounded-lg border border-orange-200">
+                  <h3 className="font-medium text-sm text-orange-800 mb-3">
+                    EtcScraperService クイックアクション
+                  </h3>
+
+                  <div className="space-y-3">
+                    {/* Latest Session Info */}
+                    {etcScraperLoading.loadingLatest ? (
+                      <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg">
+                        <span className="flex items-center gap-2 text-sm text-blue-700">
+                          <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24">
+                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                          </svg>
+                          最新セッション情報を取得中...
+                        </span>
+                      </div>
+                    ) : latestSessionInfo?.session ? (
+                      <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg">
+                        <div className="text-sm font-medium text-blue-800 mb-2">
+                          最新セッション: {latestSessionInfo.session.name}
+                        </div>
+                        <div className="text-xs text-blue-700 mb-2">
+                          ファイル数: {latestSessionInfo.files.length}件
+                        </div>
+                        {latestSessionInfo.files.length > 0 && (
+                          <div className="space-y-1">
+                            {latestSessionInfo.files.map((file) => (
+                              <div key={file.name} className="flex justify-between items-center text-xs bg-white px-2 py-1 rounded">
+                                <span className="font-mono text-blue-900 truncate flex-1">{file.name}</span>
+                                <span className="text-blue-600 ml-2">{(file.size / 1024).toFixed(1)} KB</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ) : latestSessionInfo ? (
+                      <div className="p-3 bg-gray-50 border border-gray-200 rounded-lg">
+                        <span className="text-sm text-gray-600">セッションがありません</span>
+                      </div>
+                    ) : null}
+
+                    {/* Download Latest Button - Primary Action */}
+                    <div>
+                      <button
+                        onClick={handleDownloadLatest}
+                        disabled={etcScraperLoading.downloadFile !== null || !latestSessionInfo?.files.length}
+                        className="w-full px-4 py-3 bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed font-bold text-base shadow-md"
+                      >
+                        {etcScraperLoading.downloadFile === 'latest' ? (
+                          <span className="flex items-center justify-center gap-2">
+                            <svg className="animate-spin h-5 w-5" viewBox="0 0 24 24">
+                              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+                              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                            </svg>
+                            ダウンロード中...
+                          </span>
+                        ) : (
+                          `全${latestSessionInfo?.files.length || 0}ファイルをダウンロード`
+                        )}
+                      </button>
+                    </div>
+
+                    <hr className="border-orange-200" />
+
+                    {/* ListSessions Button */}
+                    <div>
+                      <button
+                        onClick={handleListSessions}
+                        disabled={etcScraperLoading.listSessions}
+                        className="w-full px-4 py-2 bg-orange-600 text-white rounded-lg hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed font-medium text-sm"
+                      >
+                        {etcScraperLoading.listSessions ? (
+                          <span className="flex items-center justify-center gap-2">
+                            <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24">
+                              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+                              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                            </svg>
+                            実行中...
+                          </span>
+                        ) : (
+                          'ListSessions'
+                        )}
+                      </button>
+                    </div>
+
+                    {/* Session selector from ListSessions results */}
+                    {etcScraperSessions.length > 0 && (
+                      <div>
+                        <label className="block text-xs text-orange-700 mb-1">
+                          セッション選択 ({etcScraperSessions.length}件)
+                        </label>
+                        <select
+                          value={selectedSessionId}
+                          onChange={(e) => setSelectedSessionId(e.target.value)}
+                          className="w-full px-3 py-2 border border-orange-300 rounded-lg text-sm"
+                        >
+                          <option value="">選択してください...</option>
+                          {etcScraperSessions.map((session, idx) => (
+                            <option key={session.name || idx} value={session.name}>
+                              {session.name} ({session.file_count ?? 0} files)
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    {/* ListSessionFiles Button */}
+                    <div>
+                      <button
+                        onClick={handleListSessionFiles}
+                        disabled={etcScraperLoading.listSessionFiles || !selectedSessionId}
+                        className="w-full px-4 py-2 bg-orange-600 text-white rounded-lg hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed font-medium text-sm"
+                      >
+                        {etcScraperLoading.listSessionFiles ? (
+                          <span className="flex items-center justify-center gap-2">
+                            <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24">
+                              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+                              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                            </svg>
+                            実行中...
+                          </span>
+                        ) : (
+                          <>ListSessionFiles {selectedSessionId ? `(${selectedSessionId})` : '(セッションを選択)'}</>
+                        )}
+                      </button>
+                    </div>
+
+                    {/* File List with Download Buttons */}
+                    {sessionFiles.length > 0 && (
+                      <div className="p-3 bg-orange-100 border border-orange-300 rounded-lg">
+                        <span className="text-sm font-medium text-orange-800 block mb-2">
+                          ファイル一覧 ({sessionFiles.length}件)
+                        </span>
+                        <div className="space-y-2">
+                          {sessionFiles.map((file) => (
+                            <div key={file.name} className="flex items-center justify-between gap-2 p-2 bg-white rounded border border-orange-200">
+                              <div className="flex-1 min-w-0">
+                                <p className="text-xs font-mono text-orange-900 truncate">{file.name}</p>
+                                <p className="text-xs text-orange-600">{(file.size / 1024).toFixed(1)} KB</p>
+                              </div>
+                              <button
+                                onClick={() => handleDownloadFile(file.name)}
+                                disabled={etcScraperLoading.downloadFile !== null}
+                                className="px-3 py-1 bg-orange-600 text-white rounded hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-medium flex-shrink-0"
+                              >
+                                {etcScraperLoading.downloadFile === file.name ? (
+                                  <span className="flex items-center gap-1">
+                                    <svg className="animate-spin h-3 w-3" viewBox="0 0 24 24">
+                                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+                                      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                                    </svg>
+                                    DL中...
+                                  </span>
+                                ) : (
+                                  'Download'
+                                )}
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* EtcScraper Response */}
+                    {etcScraperResponse && (
+                      <div className="p-3 bg-green-50 border border-green-200 rounded-lg">
+                        <span className="text-sm font-medium text-green-700">結果</span>
+                        <pre className="text-xs text-green-800 font-mono whitespace-pre-wrap overflow-auto max-h-48 mt-1">
+                          {etcScraperResponse}
+                        </pre>
+                      </div>
+                    )}
+
+                    {/* EtcScraper Error */}
+                    {etcScraperError && (
+                      <div className="p-3 bg-red-50 border border-red-200 rounded-lg">
+                        <span className="text-sm font-medium text-red-700">エラー</span>
+                        <pre className="text-xs text-red-800 font-mono mt-1">{etcScraperError}</pre>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* HTTPS Discovered Services */}
+              {httpsServices.length > 0 && (
+                <div className="p-4 bg-green-50 rounded-lg border border-green-200">
+                  <h3 className="font-medium text-sm text-green-800 mb-3">
+                    発見されたサービス ({httpsServices.length})
+                  </h3>
+                  <div className="space-y-3">
+                    {httpsServices.map((service) => (
+                      <div key={service.name}>
+                        <div className="font-mono text-sm text-green-700 mb-1">
+                          {service.name}
+                        </div>
+                        <div className="ml-4 space-y-1">
+                          {service.methods.map((method) => {
+                            const fullPath = `/${service.name}/${method.name}`;
+                            const inputFields = method.inputType ? httpsMessages.get(method.inputType)?.fields : undefined;
+                            return (
+                              <button
+                                key={fullPath}
+                                onClick={() => {
+                                  setSelectedHttpsMethod({
+                                    ...method,
+                                    fullPath,
+                                    serviceName: service.name,
+                                  });
+                                  // Generate default JSON from input type fields
+                                  setHttpsRequestJson(generateDefaultJson(inputFields));
+                                  setHttpsCallResponse(null);
+                                  setHttpsCallError(null);
+                                }}
+                                className={`flex items-center gap-2 text-sm w-full text-left px-2 py-1 rounded transition-colors ${
+                                  selectedHttpsMethod?.fullPath === fullPath
+                                    ? 'bg-green-200 text-green-800'
+                                    : 'text-gray-600 hover:bg-green-100'
+                                }`}
+                              >
+                                <span className="font-mono">{method.name}</span>
+                                {method.serverStreaming && (
+                                  <span className="px-1.5 py-0.5 text-xs bg-blue-100 text-blue-700 rounded">
+                                    streaming
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* HTTPS Method Execution */}
+              {selectedHttpsMethod && (
+                <div className="p-4 bg-gray-50 rounded-lg border border-gray-200">
+                  <h3 className="font-medium text-sm text-gray-700 mb-3">
+                    メソッド実行: {selectedHttpsMethod.fullPath}
+                  </h3>
+
+                  {/* Input Type Info */}
+                  {selectedHttpsMethod.inputType && (
+                    <div className="mb-3 p-2 bg-blue-50 border border-blue-200 rounded text-xs">
+                      <div className="font-medium text-blue-700 mb-1">
+                        入力型: {selectedHttpsMethod.inputType.replace(/^\./, '')}
+                      </div>
+                      {selectedHttpsMethodFields && selectedHttpsMethodFields.length > 0 && (
+                        <div className="text-blue-600 space-y-0.5">
+                          {selectedHttpsMethodFields.map((field) => (
+                            <div key={field.name} className="font-mono">
+                              <span className="text-blue-800">{field.jsonName || field.name}</span>
+                              <span className="text-blue-500">: {field.type.replace('TYPE_', '').toLowerCase()}</span>
+                              {field.label === 'LABEL_REPEATED' && <span className="text-purple-600">[]</span>}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Request JSON Input */}
+                  <div className="mb-4">
+                    <label className="block text-sm text-gray-600 mb-1">
+                      Request (JSON)
+                    </label>
+                    <textarea
+                      value={httpsRequestJson}
+                      onChange={(e) => setHttpsRequestJson(e.target.value)}
+                      className="w-full px-3 py-2 border border-gray-300 rounded-lg font-mono text-sm h-24"
+                      placeholder="{}"
+                    />
+                  </div>
+
+                  {/* Execute Button */}
+                  <button
+                    onClick={handleHttpsCall}
+                    disabled={httpsCallLoading}
+                    className="w-full px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed font-medium"
+                  >
+                    {httpsCallLoading ? (
+                      <span className="flex items-center justify-center gap-2">
+                        <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24">
+                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                        </svg>
+                        実行中...
+                      </span>
+                    ) : (
+                      '実行'
+                    )}
+                  </button>
+
+                  {/* HTTPS Response */}
+                  {httpsCallResponse && (
+                    <div className="mt-4 p-3 bg-green-50 border border-green-200 rounded-lg">
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-sm font-medium text-green-700">成功</span>
+                        {httpsCallLatency !== null && (
+                          <span className="text-xs text-green-600">{httpsCallLatency}ms</span>
+                        )}
+                      </div>
+                      <pre className="text-xs text-green-800 font-mono whitespace-pre-wrap overflow-auto max-h-64">
+                        {httpsCallResponse}
+                      </pre>
+                    </div>
+                  )}
+
+                  {/* HTTPS Error */}
+                  {httpsCallError && (
+                    <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-lg">
+                      <span className="text-sm font-medium text-red-700">エラー</span>
+                      <pre className="text-xs text-red-800 font-mono mt-1">{httpsCallError}</pre>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
 
         {/* Right Column - Status */}
